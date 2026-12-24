@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# One command for the whole server. Run ./server help
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+
+ALL="films files monitor lab jobs"
+say() { printf '%s\n' "$*"; }
+ok() { printf '  ok    %s\n' "$*"; }
+bad() { printf '  FIX   %s\n' "$*"; }
+die() { printf 'Stopped: %s\n' "$*" >&2; exit 1; }
+root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+
+dk() { if docker info >/dev/null 2>&1; then docker "$@"; else root docker "$@"; fi; }
+dc() { dk compose "$@"; }
+env_get() { sed -n "s/^$1=//p" .env | tail -1; }
+need_env() { [ -f .env ] || die "run ./server setup first"; }
+profiles() { env_get COMPOSE_PROFILES | tr ',' ' '; }
+
+make_dirs() {
+  mkdir -p data/jellyfin/config data/jellyfin/cache data/syncthing data/monitor data/jobs \
+    files backups media/films media/series
+}
+
+cmd_setup() {
+  [ "$(id -u)" != 0 ] || die "run this as your normal user, without sudo"
+  command -v docker >/dev/null || die "Docker is not installed"
+  if [ ! -f .env ]; then
+    sed -e "s/^PUID=.*/PUID=$(id -u)/" -e "s/^PGID=.*/PGID=$(id -g)/" .env.example > .env
+    chmod 600 .env
+    say "Created .env"
+  fi
+  make_dirs
+  say "Building and starting. The first time downloads a few hundred MB..."
+  cmd_start
+  cmd_expose
+  say
+  cmd_doctor || true
+}
+
+cmd_start() { need_env; make_dirs; dc up -d --build --remove-orphans; }
+cmd_stop() { need_env; dc --profile '*' stop; }
+cmd_logs() { need_env; dc logs --tail 80 -f "$@"; }
+
+cmd_expose() {
+  need_env
+  command -v tailscale >/dev/null || die "install Tailscale first: README, step 1"
+  tailscale status >/dev/null 2>&1 || die "Tailscale is not connected: sudo tailscale up"
+  say "Opening private addresses. If Tailscale prints a link, open it and turn on HTTPS."
+  local p on
+  on=" $(profiles) "
+  root tailscale serve --bg --https=443 http://127.0.0.1:8090 >/dev/null
+  for p in films:8443:8096 lab:8444:3000 monitor:8445:3001 files:8446:8384; do
+    IFS=: read -r name out in <<< "$p"
+    if [[ "$on" == *" $name "* ]]; then
+      root tailscale serve --bg --https="$out" "http://127.0.0.1:$in" >/dev/null
+    else
+      root tailscale serve --https="$out" off >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ "$on" == *" files "* ]]; then
+    root tailscale serve --bg --tcp=22000 tcp://127.0.0.1:22000 >/dev/null
+  else
+    root tailscale serve --tcp=22000 off >/dev/null 2>&1 || true
+  fi
+  cmd_address
+}
+
+cmd_address() {
+  local name
+  name=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+  say "Homepage: https://$name"
+}
+
+set_profiles() { sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$1/" .env; }
+
+cmd_add() {
+  need_env
+  [[ " $ALL " == *" ${1:-} "* ]] || die "choose one of: $ALL"
+  local list
+  list=$(printf '%s\n' "$(profiles)" "$1" | tr ' ' '\n' | sed '/^$/d' | sort -u | paste -sd,)
+  set_profiles "$list"
+  cmd_start
+  cmd_expose
+}
+
+cmd_remove() {
+  need_env
+  [[ " $ALL " == *" ${1:-} "* ]] || die "choose one of: $ALL"
+  local list svc
+  list=$(profiles | tr ' ' '\n' | sed '/^$/d' | { grep -vx "$1" || true; } | paste -sd,)
+  case "$1" in films) svc=jellyfin ;; files) svc=syncthing ;; *) svc=$1 ;; esac
+  dc --profile '*' rm -sf "$svc"
+  set_profiles "$list"
+  cmd_start
+  cmd_expose
+  say "$1 is off. Its data is still in data/."
+}
+
+cmd_backup() {
+  need_env
+  local file running
+  make_dirs
+  file="backups/guelma-$(date +%Y%m%d-%H%M%S).tar.gz"
+  running=$(dc ps --services --status running | paste -sd' ')
+  # Databases are only safe to copy while their app is stopped.
+  # shellcheck disable=SC2086
+  if [ -n "$running" ]; then
+    # Even if the copy fails, the apps come back.
+    # shellcheck disable=SC2064
+    trap "dc start $running >/dev/null" EXIT
+    dc stop $running >/dev/null
+  fi
+  root tar -czf "$file.part" --exclude=data/jellyfin/cache .env data sites jobs
+  root chown "$(env_get PUID):$(env_get PGID)" "$file.part"
+  root chmod 600 "$file.part"
+  mv "$file.part" "$file"
+  # shellcheck disable=SC2086
+  if [ -n "$running" ]; then
+    dc start $running >/dev/null
+    trap - EXIT
+  fi
+  # shellcheck disable=SC2012
+  ls -1t backups/guelma-*.tar.gz | tail -n +8 | xargs -r rm --
+  say "Saved $file ($(du -h "$file" | cut -f1)). The last 7 are kept."
+}
+
+cmd_restore() {
+  need_env
+  local file=${1:-} answer
+  [ -f "$file" ] || die "usage: ./server restore backups/FILE.tar.gz"
+  tar -tzf "$file" >/dev/null || die "this backup is damaged"
+  read -rp "Replace the current data with $file? Type yes: " answer
+  [ "$answer" = yes ] || die "nothing changed"
+  dc --profile '*' stop
+  local old
+  old="data.before-restore-$(date +%Y%m%d-%H%M%S)"
+  root mv data "$old"
+  root tar -xzpf "$file"
+  cmd_start
+  say "Restored. Your previous data is in $old"
+}
+
+cmd_update() {
+  need_env
+  cmd_backup
+  git pull --ff-only
+  dc pull --ignore-buildable
+  dc build --pull
+  cmd_start
+}
+
+cmd_always_on() {
+  say "Making the board survive reboots, sleep and wifi power saving."
+  root systemctl enable docker tailscaled
+  root systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+  if [ -d /etc/NetworkManager/conf.d ]; then
+    printf '[connection]\nwifi.powersave=2\n' | root tee /etc/NetworkManager/conf.d/99-guelma-powersave.conf >/dev/null
+    root systemctl reload NetworkManager || true
+  fi
+  root tee /etc/systemd/system/guelma-backup.service >/dev/null <<UNIT
+[Unit]
+Description=Guelma server backup
+[Service]
+Type=oneshot
+ExecStart="$PWD/server" backup
+UNIT
+  root tee /etc/systemd/system/guelma-backup.timer >/dev/null <<'UNIT'
+[Unit]
+Description=Weekly Guelma server backup
+[Timer]
+OnCalendar=Fri 04:30
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+  root systemctl daemon-reload
+  root systemctl enable --now guelma-backup.timer
+  say "Done. A backup runs every Friday at 04:30."
+}
+
+cmd_desktop() {
+  case "${1:-}" in
+    off) root systemctl set-default multi-user.target; say "The desktop stays off after the next reboot. This frees memory." ;;
+    on) root systemctl set-default graphical.target; say "The desktop comes back after the next reboot." ;;
+    *) die "usage: ./server desktop on|off" ;;
+  esac
+}
+
+cmd_doctor() {
+  local fail=0 used
+  say "Check:"
+  if [ -c /dev/net/tun ]; then ok "network tunnel available"; else bad "/dev/net/tun is missing: Tailscale can't work"; fail=1; fi
+  if command -v tailscale >/dev/null && tailscale status >/dev/null 2>&1; then ok "Tailscale connected"; else bad "sudo tailscale up"; fail=1; fi
+  if dk info >/dev/null 2>&1; then ok "Docker running"; else bad "sudo systemctl start docker"; fail=1; fi
+  if curl -fsS -m 5 http://127.0.0.1:8090/api/status >/dev/null 2>&1; then ok "homepage answers"; else bad "./server logs hub"; fail=1; fi
+  used=$(df --output=pcent . | tail -1 | tr -dc 0-9)
+  if [ "$used" -lt 85 ]; then ok "storage ${used}% full"; else bad "storage ${used}% full: delete films"; fail=1; fi
+  if systemctl is-enabled guelma-backup.timer >/dev/null 2>&1; then ok "weekly backup on"; else bad "./server always-on"; fail=1; fi
+  return "$fail"
+}
+
+cmd_check_data() { need_env; dc exec hub python sports.py; }
+
+cmd_help() {
+  cat <<'TXT'
+./server setup            first installation
+./server start | stop     start or stop everything
+./server add NAME         turn on: films, files, monitor, lab, jobs
+./server remove NAME      turn one off and keep its data
+./server doctor           find what is broken
+./server logs [NAME]      see messages (Ctrl+C to leave)
+./server check-data       test the F1, MotoGP and NBA sources
+./server address          show the homepage address
+./server backup           save now
+./server restore FILE     go back to a backup
+./server update           back up, then update everything
+./server always-on        start on boot, no sleep, weekly backup
+./server desktop on|off   XFCE desktop at boot
+TXT
+}
+
+case "${1:-help}" in
+  setup|start|stop|logs|expose|address|add|remove|backup|restore|update|desktop|doctor|help) c=$1; shift || true; "cmd_$c" "$@" ;;
+  always-on) cmd_always_on ;;
+  check-data) cmd_check_data ;;
+  *) cmd_help; exit 1 ;;
+esac

@@ -1,0 +1,13 @@
+.env
+data/
+backups/
+files/
+media/*
+!media/films/
+!media/series/
+media/films/*
+media/series/*
+!media/**/.gitkeep
+data.before-restore-*/
+__pycache__/
+*.log

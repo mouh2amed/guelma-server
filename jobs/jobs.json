@@ -1,0 +1,4 @@
+[
+  {"name": "health-log", "script": "health_log.py", "every_minutes": 30},
+  {"name": "example-daily", "script": "example.py", "daily_at": "08:00", "enabled": false}
+]

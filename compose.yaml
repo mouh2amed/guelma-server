@@ -1,0 +1,96 @@
+# Every port is bound to 127.0.0.1 on purpose. Docker's published ports skip ufw,
+# so nothing here is reachable from the wifi or the internet. Tailscale Serve is
+# the only door: see the expose step in ./server.
+name: guelma-server
+
+x-common: &common
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "5m", max-file: "2" }
+
+services:
+  hub:
+    <<: *common
+    build: ./hub
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      TZ: ${TZ:-Africa/Algiers}
+      PROFILES: ${COMPOSE_PROFILES:-}
+    volumes:
+      - ./sites:/sites:ro
+    ports: ["127.0.0.1:8090:8090"]
+    mem_limit: 128m
+
+  jellyfin:
+    <<: *common
+    image: jellyfin/jellyfin:latest
+    profiles: [films]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      TZ: ${TZ:-Africa/Algiers}
+    volumes:
+      - ./data/jellyfin/config:/config
+      - ./data/jellyfin/cache:/cache
+      - ./media:/media:ro
+    ports: ["127.0.0.1:8096:8096"]
+    mem_limit: 1200m
+
+  syncthing:
+    <<: *common
+    image: syncthing/syncthing:latest
+    profiles: [files]
+    hostname: guelma-server
+    environment:
+      TZ: ${TZ:-Africa/Algiers}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      STGUIADDRESS: 0.0.0.0:8384
+    volumes:
+      - ./data/syncthing:/var/syncthing
+      - ./files:/files
+    ports:
+      - "127.0.0.1:8384:8384"
+      - "127.0.0.1:22000:22000/tcp"
+    mem_limit: 384m
+
+  monitor:
+    <<: *common
+    image: louislam/uptime-kuma:2
+    profiles: [monitor]
+    environment:
+      TZ: ${TZ:-Africa/Algiers}
+    volumes:
+      - ./data/monitor:/app/data
+    ports: ["127.0.0.1:3001:3001"]
+    mem_limit: 384m
+
+  # Vulnerable on purpose. It has its own network and is never public.
+  lab:
+    <<: *common
+    image: bkimminich/juice-shop:latest
+    profiles: [lab]
+    networks: [lab]
+    ports: ["127.0.0.1:3000:3000"]
+    mem_limit: 512m
+
+  jobs:
+    <<: *common
+    image: python:3.13-alpine
+    profiles: [jobs]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    command: ["python", "-u", "/jobs/runner.py"]
+    environment:
+      TZ: ${TZ:-Africa/Algiers}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./jobs:/jobs:ro
+      - ./data/jobs:/data
+    mem_limit: 512m
+
+networks:
+  default: {}
+  lab: {}
